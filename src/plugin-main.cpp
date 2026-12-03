@@ -191,7 +191,7 @@ static void add_vx_menu(void)
 	QObject::connect(report, &QAction::triggered, [] { vx_report_show(); });
 
 	QAction *discord = help->addAction(QStringLiteral("💬 Support en direct (Discord)…"));
-	QObject::connect(discord, &QAction::triggered, [] { open_url("https://discord.gg/GzWeYEjPx"); });
+	QObject::connect(discord, &QAction::triggered, [] { open_url("https://discord.com/invite/s3rjtcVtse"); });
 
 	QAction *checkUpd = menu->addAction(QStringLiteral("Vérifier les mises à jour…"));
 	QObject::connect(checkUpd, &QAction::triggered, [menu] { vx_updater_check_manual(menu); });

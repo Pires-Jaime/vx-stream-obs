@@ -1303,8 +1303,8 @@ private:
 		if (!f.open(QIODevice::ReadOnly))
 			return out;
 		const QJsonArray arr = QJsonDocument::fromJson(f.readAll()).array();
-		for (const auto &v : arr)
-			out << v.toString();
+		for (qsizetype i = 0; i < arr.size(); i++)
+			out << arr.at(i).toString();
 		return out;
 	}
 

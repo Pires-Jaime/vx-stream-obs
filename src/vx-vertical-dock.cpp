@@ -51,7 +51,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
 #include <atomic>
-#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1357,11 +1356,12 @@ private:
 			// Ordre enregistré d'abord ; les scènes inconnues (nouvelles) à la suite.
 			const QStringList order = loadOrder();
 			std::stable_sort(names.begin(), names.end(), [&order](const QString &a, const QString &b) {
-				const int ia = order.indexOf(a), ib = order.indexOf(b);
-				return (ia < 0 ? INT_MAX : ia) < (ib < 0 ? INT_MAX : ib);
+				const qsizetype ia = order.indexOf(a), ib = order.indexOf(b);
+				const qsizetype last = order.size();
+				return (ia < 0 ? last : ia) < (ib < 0 ? last : ib);
 			});
 			list->addItems(names);
-			const int curRow = names.indexOf(curName);
+			const int curRow = (int)names.indexOf(curName);
 			if (curRow >= 0)
 				list->setCurrentRow(curRow);
 		}

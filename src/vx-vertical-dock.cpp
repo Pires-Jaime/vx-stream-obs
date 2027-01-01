@@ -23,19 +23,26 @@ SPDX-License-Identifier: GPL-2.0-or-later
 #include <obs-frontend-api.h>
 #include <plugin-support.h>
 
+#include <QAbstractItemView>
+#include <QDropEvent>
+#include <QFile>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QSignalBlocker>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QWidget>
@@ -44,6 +51,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -386,7 +394,12 @@ protected:
 			}
 			const int h = handleAt(sb, cx, cy);
 			if (h >= 0) {
+				// Alt + poignée = RECADRER (comme l'aperçu d'OBS) au lieu de
+				// redimensionner. Lu AVANT beginDrag, qui normalise l'item.
+				const bool alt = e->modifiers().testFlag(Qt::AltModifier);
 				beginDrag(selItem, (DragMode)(Resize0 + h), sb, cx, cy);
+				if (alt)
+					cropDrag = beginCrop(selItem, sb);
 				return;
 			}
 		}
@@ -554,6 +567,13 @@ protected:
 			const bool top = (h == HTL || h == HT || h == HTR);
 			const bool bottom = (h == HBL || h == HB || h == HBR);
 
+			// Alt tenu au début du geste : on rogne le contenu, qui reste en place
+			// et à la même échelle ; seul le bord saisi avance ou recule.
+			if (cropDrag) {
+				cropMove(dx, dy, left, right, top, bottom);
+				return;
+			}
+
 			// Item PIVOTÉ : sa boîte écran ne représente plus ses dimensions →
 			// on redimensionne dans son repère local (et sans magnétisme, qui
 			// n'aurait pas de sens sur des bords obliques).
@@ -592,6 +612,7 @@ protected:
 	{
 		if (mode != None) {
 			mode = None;
+			cropDrag = false;
 			dragItem = nullptr;
 			dragItems.clear();
 			s_snapV = s_snapH = -1.0f;
@@ -631,6 +652,12 @@ private:
 	float startRot = 0.0f;
 	vec2 startBounds{};
 	vec2 startPos{};
+	// Recadrage en cours (Alt + poignée) : recadrage, échelle du contenu et boîte
+	// du contenu VISIBLE au début du geste.
+	bool cropDrag = false;
+	obs_sceneitem_crop startCrop{};
+	float cropScale = 1.0f;
+	Box cropBox{};
 	// Groupe déplacé : (item, boîte au début du geste). Un seul élément en
 	// sélection simple ; tous les sélectionnés en déplacement de groupe.
 	std::vector<std::pair<obs_sceneitem_t *, Box>> dragItems;
@@ -706,9 +733,102 @@ private:
 		return -1;
 	}
 
+	// Prépare un recadrage (Alt + poignée). Renvoie false quand il n'a pas de sens
+	// (item pivoté, source sans taille, cadre étiré) : le geste reste alors un
+	// redimensionnement normal.
+	bool beginCrop(obs_sceneitem_t *item, const Box &b)
+	{
+		obs_source_t *src = obs_sceneitem_get_source(item);
+		const float sw = src ? (float)obs_source_get_width(src) : 0.0f;
+		const float sh = src ? (float)obs_source_get_height(src) : 0.0f;
+		if (sw < 2.0f || sh < 2.0f || std::fabs(startRot) > 0.01f)
+			return false;
+		apply_aabb(item, b); // cadre centré, même modèle que le reste de l'éditeur
+		obs_transform_info ti;
+		obs_sceneitem_get_info2(item, &ti);
+		const bool outer = ti.bounds_type == OBS_BOUNDS_SCALE_OUTER;
+		if (ti.bounds_type != OBS_BOUNDS_SCALE_INNER && !outer)
+			return false;
+		obs_sceneitem_crop c;
+		obs_sceneitem_get_crop(item, &c);
+		float cw = sw - (float)(c.left + c.right), ch = sh - (float)(c.top + c.bottom);
+		if (cw < 2.0f || ch < 2.0f || ti.bounds.x < 1.0f || ti.bounds.y < 1.0f)
+			return false;
+		const float s = outer ? std::max(ti.bounds.x / cw, ti.bounds.y / ch)
+				      : std::min(ti.bounds.x / cw, ti.bounds.y / ch);
+		if (!(s > 0.0001f))
+			return false;
+		if (outer) {
+			// « Remplir » : ce qui déborde du cadre est déjà caché. On le traduit
+			// en recadrage explicite, pour repartir de ce qui est VISIBLE.
+			const int ox = (int)std::lround(std::max(0.0f, (cw * s - ti.bounds.x) / 2.0f / s));
+			const int oy = (int)std::lround(std::max(0.0f, (ch * s - ti.bounds.y) / 2.0f / s));
+			c.left += ox;
+			c.right += ox;
+			c.top += oy;
+			c.bottom += oy;
+			cw = sw - (float)(c.left + c.right);
+			ch = sh - (float)(c.top + c.bottom);
+			if (cw < 2.0f || ch < 2.0f)
+				return false;
+		}
+		const float dw = cw * s, dh = ch * s;
+		startCrop = c;
+		cropScale = s;
+		cropBox = Box{ti.pos.x - dw / 2, ti.pos.y - dh / 2, ti.pos.x + dw / 2, ti.pos.y + dh / 2};
+		return true;
+	}
+
+	void cropMove(float dx, float dy, bool left, bool right, bool top, bool bottom)
+	{
+		const float s = cropScale;
+		obs_sceneitem_crop c = startCrop;
+		Box d = cropBox;
+		const float w = cropBox.x1 - cropBox.x0, h = cropBox.y1 - cropBox.y0;
+		// Pixels SOURCE à rogner en plus (négatif = on rend ce qui était rogné),
+		// bornés : jamais au-delà du bord de la source, jamais sous 16 px affichés.
+		auto step = [s](float move, int already, float room) {
+			const float lo = -(float)already * s, hi = std::max(lo, room - 16.0f);
+			return (int)std::lround(std::clamp(move, lo, hi) / s);
+		};
+		if (left) {
+			const int n = step(dx, startCrop.left, w);
+			c.left = startCrop.left + n;
+			d.x0 = cropBox.x0 + (float)n * s;
+		}
+		if (right) {
+			const int n = step(-dx, startCrop.right, w);
+			c.right = startCrop.right + n;
+			d.x1 = cropBox.x1 - (float)n * s;
+		}
+		if (top) {
+			const int n = step(dy, startCrop.top, h);
+			c.top = startCrop.top + n;
+			d.y0 = cropBox.y0 + (float)n * s;
+		}
+		if (bottom) {
+			const int n = step(-dy, startCrop.bottom, h);
+			c.bottom = startCrop.bottom + n;
+			d.y1 = cropBox.y1 - (float)n * s;
+		}
+		obs_sceneitem_set_crop(dragItem, &c);
+		obs_transform_info ti;
+		obs_sceneitem_get_info2(dragItem, &ti);
+		ti.pos.x = (d.x0 + d.x1) / 2;
+		ti.pos.y = (d.y0 + d.y1) / 2;
+		ti.alignment = OBS_ALIGN_CENTER;
+		ti.bounds_alignment = OBS_ALIGN_CENTER;
+		ti.bounds_type = OBS_BOUNDS_SCALE_INNER;
+		ti.crop_to_bounds = false;
+		ti.bounds.x = d.x1 - d.x0;
+		ti.bounds.y = d.y1 - d.y0;
+		obs_sceneitem_set_info2(dragItem, &ti);
+	}
+
 	void beginDrag(obs_sceneitem_t *item, DragMode m, const Box &b, float cx, float cy)
 	{
 		mode = m;
+		cropDrag = false;
 		dragItem = item;
 		startBox = b;
 		grabCx = cx;
@@ -1090,6 +1210,26 @@ private:
 
 // ── Dock 2 : scènes verticales ───────────────────────────────────────────────
 
+// Liste qu'on réordonne en glissant une ligne. QListWidget déplace la ligne
+// lui-même (retrait puis insertion, sans signal « rowsMoved ») : on prévient
+// donc l'appelant après le dépôt, au tour de boucle suivant — il peut alors
+// rebâtir la liste sans le faire au milieu du glisser-déposer.
+class ReorderList : public QListWidget {
+public:
+	using QListWidget::QListWidget;
+	std::function<void()> onReordered;
+
+protected:
+	void dropEvent(QDropEvent *e) override
+	{
+		QListWidget::dropEvent(e);
+		QTimer::singleShot(0, this, [this] {
+			if (onReordered)
+				onReordered();
+		});
+	}
+};
+
 class VertScenesDock : public QWidget {
 public:
 	VertScenesDock()
@@ -1098,7 +1238,21 @@ public:
 		root->setContentsMargins(6, 6, 6, 6);
 		root->setSpacing(4);
 
-		list = new QListWidget(this);
+		auto *rl = new ReorderList(this);
+		rl->onReordered = [this] {
+			saveOrder();
+		};
+		list = rl;
+		// Ordre libre, comme le dock Scènes d'OBS : on glisse une scène, ou on
+		// utilise les flèches. libobs n'ordonne pas les scènes d'un canvas :
+		// l'ordre est gardé dans un petit fichier à côté de la configuration.
+		list->setDragDropMode(QAbstractItemView::InternalMove);
+		list->setDefaultDropAction(Qt::MoveAction);
+		list->setToolTip(
+			QStringLiteral("Glisse une scène pour changer l'ordre. Clic droit : renommer, supprimer."));
+		list->setContextMenuPolicy(Qt::CustomContextMenu);
+		connect(list, &QListWidget::customContextMenuRequested, this,
+			[this](const QPoint &p) { showMenu(list->mapToGlobal(p)); });
 		connect(list, &QListWidget::currentRowChanged, this, [this](int) {
 			if (!refreshing)
 				onSelect();
@@ -1112,9 +1266,19 @@ public:
 		del->setFixedWidth(28);
 		del->setToolTip(QStringLiteral("Supprimer la scène"));
 		connect(del, &QPushButton::clicked, this, [this] { onRemove(); });
+		auto *up = new QToolButton(this);
+		up->setArrowType(Qt::UpArrow);
+		up->setToolTip(QStringLiteral("Monter la scène dans la liste"));
+		connect(up, &QToolButton::clicked, this, [this] { moveRow(-1); });
+		auto *down = new QToolButton(this);
+		down->setArrowType(Qt::DownArrow);
+		down->setToolTip(QStringLiteral("Descendre la scène dans la liste"));
+		connect(down, &QToolButton::clicked, this, [this] { moveRow(1); });
 		row->addWidget(add);
 		row->addWidget(del);
 		row->addStretch(1);
+		row->addWidget(up);
+		row->addWidget(down);
 		root->addLayout(row);
 
 		vx_register_refresher([this] { refresh(); });
@@ -1125,6 +1289,52 @@ private:
 	QListWidget *list = nullptr;
 	bool refreshing = false;
 
+	static QString orderFile()
+	{
+		char *p = obs_module_config_path("vertical-scenes-order.json");
+		const QString out = p ? QString::fromUtf8(p) : QString();
+		bfree(p);
+		return out;
+	}
+
+	static QStringList loadOrder()
+	{
+		QStringList out;
+		QFile f(orderFile());
+		if (!f.open(QIODevice::ReadOnly))
+			return out;
+		const QJsonArray arr = QJsonDocument::fromJson(f.readAll()).array();
+		for (const auto &v : arr)
+			out << v.toString();
+		return out;
+	}
+
+	// Écrit l'ordre affiché. Appelé après un glisser-déposer, une flèche, un
+	// renommage, une création ou une suppression.
+	void saveOrder()
+	{
+		QJsonArray arr;
+		for (int i = 0; i < list->count(); i++)
+			arr.append(list->item(i)->text());
+		QFile f(orderFile());
+		if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+			f.write(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+	}
+
+	void moveRow(int delta)
+	{
+		const int from = list->currentRow(), to = from + delta;
+		if (from < 0 || to < 0 || to >= list->count())
+			return;
+		{
+			QSignalBlocker block(list); // la scène courante ne change pas
+			QListWidgetItem *it = list->takeItem(from);
+			list->insertItem(to, it);
+			list->setCurrentRow(to);
+		}
+		saveOrder();
+	}
+
 	void refresh()
 	{
 		refreshing = true;
@@ -1133,29 +1343,76 @@ private:
 		obs_canvas_t *canvas = vx_vert_canvas();
 		if (canvas) {
 			obs_scene_t *cur = current_scene();
-			const char *curName = cur ? obs_source_get_name(obs_scene_get_source(cur)) : nullptr;
-			struct Ctx {
-				QListWidget *list;
-				const char *cur;
-				int curRow;
-				int row;
-			} ctx{list, curName, -1, 0};
+			const QString curName = cur ? QString::fromUtf8(obs_source_get_name(obs_scene_get_source(cur)))
+						    : QString();
+			QStringList names;
 			obs_canvas_enum_scenes(
 				canvas,
 				[](void *p, obs_source_t *src) {
-					auto *c = static_cast<Ctx *>(p);
 					const char *n = obs_source_get_name(src);
-					c->list->addItem(QString::fromUtf8(n ? n : "?"));
-					if (c->cur && n && strcmp(c->cur, n) == 0)
-						c->curRow = c->row;
-					c->row++;
+					static_cast<QStringList *>(p)->append(QString::fromUtf8(n ? n : "?"));
 					return true;
 				},
-				&ctx);
-			if (ctx.curRow >= 0)
-				list->setCurrentRow(ctx.curRow);
+				&names);
+			// Ordre enregistré d'abord ; les scènes inconnues (nouvelles) à la suite.
+			const QStringList order = loadOrder();
+			std::stable_sort(names.begin(), names.end(), [&order](const QString &a, const QString &b) {
+				const int ia = order.indexOf(a), ib = order.indexOf(b);
+				return (ia < 0 ? INT_MAX : ia) < (ib < 0 ? INT_MAX : ib);
+			});
+			list->addItems(names);
+			const int curRow = names.indexOf(curName);
+			if (curRow >= 0)
+				list->setCurrentRow(curRow);
 		}
 		refreshing = false;
+	}
+
+	void showMenu(const QPoint &globalPos)
+	{
+		QMenu m(this);
+		m.addAction(QStringLiteral("Nouvelle scène…"), [this] { onAdd(); });
+		if (list->currentItem()) {
+			m.addAction(QStringLiteral("Renommer…"), [this] { onRename(); });
+			m.addSeparator();
+			m.addAction(QStringLiteral("Monter"), [this] { moveRow(-1); });
+			m.addAction(QStringLiteral("Descendre"), [this] { moveRow(1); });
+			m.addSeparator();
+			m.addAction(QStringLiteral("Supprimer"), [this] { onRemove(); });
+		}
+		m.exec(globalPos);
+	}
+
+	void onRename()
+	{
+		obs_canvas_t *canvas = vx_vert_canvas();
+		obs_scene_t *scene = current_scene();
+		if (!canvas || !scene)
+			return;
+		obs_source_t *src = obs_scene_get_source(scene);
+		bool ok = false;
+		const QString cur = QString::fromUtf8(obs_source_get_name(src));
+		const QString n = QInputDialog::getText(this, QStringLiteral("Renommer la scène"),
+							QStringLiteral("Nom :"), QLineEdit::Normal, cur, &ok)
+					  .trimmed();
+		if (!ok || n.isEmpty() || n == cur)
+			return;
+		// Deux scènes du même nom : la seconde deviendrait introuvable.
+		obs_source_t *taken = obs_canvas_get_source_by_name(canvas, n.toUtf8().constData());
+		if (taken) {
+			obs_source_release(taken);
+			QMessageBox::information(this, QStringLiteral("Renommer la scène"),
+						 QStringLiteral("Une scène verticale porte déjà ce nom."));
+			return;
+		}
+		obs_source_set_name(src, n.toUtf8().constData());
+		if (QListWidgetItem *it = list->currentItem()) {
+			QSignalBlocker block(list);
+			it->setText(n);
+		}
+		saveOrder();
+		vx_vert_save();
+		vx_refresh_all();
 	}
 
 	void onSelect()
@@ -1189,6 +1446,7 @@ private:
 			obs_canvas_set_channel(canvas, 0, obs_scene_get_source(scene));
 		vx_vert_save();
 		vx_refresh_all();
+		saveOrder(); // la nouvelle scène prend la dernière place, de façon durable
 	}
 
 	void onRemove()
@@ -1217,6 +1475,7 @@ private:
 		}
 		vx_vert_save();
 		vx_refresh_all();
+		saveOrder();
 	}
 };
 
@@ -1230,10 +1489,25 @@ public:
 		root->setContentsMargins(6, 6, 6, 6);
 		root->setSpacing(4);
 
-		list = new QListWidget(this);
+		auto *rl = new ReorderList(this);
+		rl->onReordered = [this] {
+			applyListOrder();
+		};
+		list = rl;
+		// Même sens que le dock Sources d'OBS : EN HAUT de la liste = DEVANT à
+		// l'image. On change l'ordre en glissant une ligne, ou avec les flèches.
+		list->setDragDropMode(QAbstractItemView::InternalMove);
+		list->setDefaultDropAction(Qt::MoveAction);
+		list->setToolTip(QStringLiteral(
+			"En haut de la liste = devant à l'image. Glisse une source pour changer l'ordre. Clic droit : toutes les actions."));
 		list->setContextMenuPolicy(Qt::CustomContextMenu);
-		connect(list, &QListWidget::customContextMenuRequested, this,
-			[this](const QPoint &p) { showMenu(list->mapToGlobal(p)); });
+		connect(list, &QListWidget::customContextMenuRequested, this, [this](const QPoint &p) {
+			// Clic droit dans le vide : le menu d'ajout (dont « Coller depuis OBS »).
+			if (!list->itemAt(p) && addMenu)
+				addMenu->exec(list->mapToGlobal(p));
+			else
+				showMenu(list->mapToGlobal(p));
+		});
 		// Le MÊME menu depuis l'aperçu (clic droit sur une source), comme dans
 		// l'aperçu principal d'OBS. Relais vidé dans vx_vert_dock_destroy.
 		g_showItemMenu = [this](const QPoint &g) {
@@ -1249,6 +1523,11 @@ public:
 		auto *row = new QHBoxLayout();
 		auto *add = new QPushButton(QStringLiteral("＋ Source"), this);
 		auto *menu = new QMenu(add);
+		addMenu = menu;
+		// Les sources SÉLECTIONNÉES dans la scène d'OBS, reprises ici d'un clic.
+		// (Le presse-papiers « Copier » d'OBS n'est pas accessible à un plugin.)
+		menu->addAction(QStringLiteral("Coller depuis OBS (sources sélectionnées)"),
+				[this] { onPasteFromObs(); });
 		// Reprendre une source qui existe DÉJÀ dans OBS (comme le dock Sources) :
 		// sous-menu rempli à la volée à l'ouverture, pour rester à jour.
 		auto *existing = menu->addMenu(QStringLiteral("Source existante"));
@@ -1266,8 +1545,18 @@ public:
 		connect(fill, &QPushButton::clicked, this, [this] { onPreset(true); });
 		auto *fit = new QPushButton(QStringLiteral("Adapter"), this);
 		connect(fit, &QPushButton::clicked, this, [this] { onPreset(false); });
+		auto *up = new QToolButton(this);
+		up->setArrowType(Qt::UpArrow);
+		up->setToolTip(QStringLiteral("Avancer la source d'un plan (vers le devant)"));
+		connect(up, &QToolButton::clicked, this, [this] { moveOrder(OBS_ORDER_MOVE_UP); });
+		auto *down = new QToolButton(this);
+		down->setArrowType(Qt::DownArrow);
+		down->setToolTip(QStringLiteral("Reculer la source d'un plan (vers le fond)"));
+		connect(down, &QToolButton::clicked, this, [this] { moveOrder(OBS_ORDER_MOVE_DOWN); });
 		row->addWidget(add);
 		row->addWidget(del);
+		row->addWidget(up);
+		row->addWidget(down);
 		row->addStretch(1);
 		row->addWidget(fill);
 		row->addWidget(fit);
@@ -1279,6 +1568,76 @@ public:
 
 private:
 	QListWidget *list = nullptr;
+	QMenu *addMenu = nullptr;
+
+	void moveOrder(obs_order_movement mv)
+	{
+		obs_sceneitem_t *item = selectedItem();
+		if (!item)
+			return;
+		obs_sceneitem_set_order(item, mv);
+		vx_vert_save();
+		vx_refresh_all();
+	}
+
+	// Après un glisser-déposer : l'ordre de la liste devient l'ordre des plans.
+	// La liste est du DEVANT vers le fond ; libobs attend du fond vers le devant.
+	void applyListOrder()
+	{
+		obs_scene_t *scene = current_scene();
+		if (!scene)
+			return;
+		std::vector<obs_sceneitem_t *> order;
+		for (int i = list->count() - 1; i >= 0; i--) {
+			obs_sceneitem_t *item =
+				obs_scene_find_sceneitem_by_id(scene, list->item(i)->data(Qt::UserRole).toLongLong());
+			if (item)
+				order.push_back(item);
+		}
+		if (!order.empty())
+			obs_scene_reorder_items(scene, order.data(), order.size());
+		vx_vert_save();
+		vx_refresh_all();
+	}
+
+	// Reprend dans la scène verticale les sources sélectionnées dans la scène
+	// COURANTE d'OBS (clic sur la source dans le dock Sources ou l'aperçu d'OBS).
+	void onPasteFromObs()
+	{
+		obs_scene_t *scene = current_scene();
+		obs_source_t *main = obs_frontend_get_current_scene();
+		if (!scene || !main) {
+			if (main)
+				obs_source_release(main);
+			return;
+		}
+		std::vector<obs_source_t *> picked;
+		for (obs_sceneitem_t *item : scene_items(obs_scene_from_source(main))) {
+			obs_source_t *src = obs_sceneitem_get_source(item);
+			if (src && obs_sceneitem_selected(item) &&
+			    (obs_source_get_output_flags(src) & OBS_SOURCE_VIDEO))
+				picked.push_back(obs_source_get_ref(src));
+		}
+		obs_source_release(main);
+		if (picked.empty()) {
+			QMessageBox::information(
+				this, QStringLiteral("Coller depuis OBS"),
+				QStringLiteral(
+					"Sélectionne d'abord une ou plusieurs sources dans la scène d'OBS (dock Sources), puis reviens ici."));
+			return;
+		}
+		for (obs_source_t *src : picked) {
+			if (!src)
+				continue;
+			// « Adapter » : rien n'est amputé, comme pour une source existante.
+			obs_sceneitem_t *item = obs_scene_add(scene, src);
+			if (item)
+				apply_bounds(item, false);
+			obs_source_release(src);
+		}
+		vx_vert_save();
+		vx_refresh_all();
+	}
 
 	obs_sceneitem_t *selectedItem()
 	{
@@ -1295,14 +1654,19 @@ private:
 		const long long keep = list->currentItem() ? list->currentItem()->data(Qt::UserRole).toLongLong() : 0;
 		list->clear();
 		int selRow = -1, row = 0;
-		for (obs_sceneitem_t *item : scene_items(current_scene())) {
+		// libobs énumère du fond vers le devant : on inverse, pour que la ligne du
+		// HAUT soit la source de devant (comme le dock Sources d'OBS).
+		std::vector<obs_sceneitem_t *> items = scene_items(current_scene());
+		std::reverse(items.begin(), items.end());
+		for (obs_sceneitem_t *item : items) {
 			obs_source_t *src = obs_sceneitem_get_source(item);
 			const char *n = src ? obs_source_get_name(src) : "?";
 			QString label = QString::fromUtf8(n ? n : "?");
+			// États écrits en toutes lettres (un œil devant le nom se lisait « visible »).
 			if (!obs_sceneitem_visible(item))
-				label.prepend(QStringLiteral("👁 "));
+				label.append(QStringLiteral("  (masquée)"));
 			if (obs_sceneitem_locked(item))
-				label.prepend(QStringLiteral("🔒 "));
+				label.append(QStringLiteral("  (verrouillée)"));
 			auto *it = new QListWidgetItem(label);
 			const long long id = (long long)obs_sceneitem_get_id(item);
 			it->setData(Qt::UserRole, (qlonglong)id);
@@ -1501,12 +1865,12 @@ private:
 		});
 
 		m.addSeparator();
-		m.addAction(QStringLiteral("Monter d'un plan"), [item] {
+		m.addAction(QStringLiteral("Avancer d'un plan (monter dans la liste)"), [item] {
 			obs_sceneitem_set_order(item, OBS_ORDER_MOVE_UP);
 			vx_vert_save();
 			vx_refresh_all();
 		});
-		m.addAction(QStringLiteral("Descendre d'un plan"), [item] {
+		m.addAction(QStringLiteral("Reculer d'un plan (descendre dans la liste)"), [item] {
 			obs_sceneitem_set_order(item, OBS_ORDER_MOVE_DOWN);
 			vx_vert_save();
 			vx_refresh_all();
@@ -1528,6 +1892,13 @@ private:
 			vx_vert_save();
 		});
 		m.addAction(QStringLiteral("Adapter au cadre 9:16"), [item] {
+			apply_bounds(item, false);
+			vx_vert_save();
+		});
+		m.addAction(QStringLiteral("Retirer le recadrage"), [item] {
+			// Le recadrage se fait dans l'aperçu : Alt + une poignée.
+			obs_sceneitem_crop none{};
+			obs_sceneitem_set_crop(item, &none);
 			apply_bounds(item, false);
 			vx_vert_save();
 		});
